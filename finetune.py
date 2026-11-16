@@ -79,8 +79,10 @@ def predict(model, loader, task, mean, std):
     return values
 
 
-def train_torch(cfg, train, val, targets, task, data, out):
-    """Trains a torch model with the epoch loop; returns a function frame -> predictions."""
+def train_torch(cfg, train, val, targets, task, data, out, on_epoch=None):
+    """Trains a torch model with the epoch loop; returns a function frame -> predictions.
+
+    on_epoch(epoch, primary_validation_score) is called after every epoch (used for pruning)."""
     if cfg.train.epochs < 1 or cfg.train.batch_size < 1:
         raise ValueError('epochs and batch_size must be positive')
     model = MODELS[cfg.model.type](cfg.model, cfg.readout, len(targets), data, cfg.device)
@@ -124,6 +126,8 @@ def train_torch(cfg, train, val, targets, task, data, out):
         with (out / 'history.jsonl').open('a') as f:
             f.write(json.dumps(record) + '\n')
         print(json.dumps(record), flush=True)
+        if on_epoch is not None:
+            on_epoch(epoch, primary)  # may raise optuna.TrialPruned
         if selection < best:
             best = selection
             torch.save({'model': model.state_dict(), 'mean': mean, 'std': std,
@@ -138,12 +142,16 @@ def train_torch(cfg, train, val, targets, task, data, out):
 def cfg_dict(cfg):
     return OmegaConf.to_container(cfg, resolve=True)
 
+def run(cfg, out, on_epoch=None, evaluate_test=True):
+    """Train and evaluate one configuration, writing all artifacts to `out`.
 
-@hydra.main(config_path='conf', config_name='config', version_base='1.3')
-def main(cfg):
+    With evaluate_test=False (hyperparameter tuning) the test split is never loaded and the
+    best-epoch validation score (macro ST-RAE or macro MCC) is returned."""
+    out = Path(out)
+    (out / 'history.jsonl').unlink(missing_ok=True)
+    out.mkdir(parents=True, exist_ok=True)
     if cfg.task not in ('regression', 'classification'):
         raise ValueError(f'Unknown task {cfg.task!r}')
-    out = Path(HydraConfig.get().runtime.output_dir)
     data = Path(cfg.data)
     random.seed(cfg.seed)
     np.random.seed(cfg.seed)
@@ -187,12 +195,15 @@ def main(cfg):
         (out / 'best_iterations.json').write_text(json.dumps(best, indent=2))
         predict_frame = model.predict
     else:
-        predict_frame = train_torch(cfg, train, val, targets, task, data, out)
+        predict_frame = train_torch(cfg, train, val, targets, task, data, out, on_epoch)
     validation_predictions = predict_frame(val)
-    (out / 'validation_metrics.json').write_text(json.dumps(metrics(val, validation_predictions, targets, task), indent=2))
+    val_scores = metrics(val, validation_predictions, targets, task)
+    (out / 'validation_metrics.json').write_text(json.dumps(val_scores, indent=2))
     vp = val[['SMILES', 'Molecule_Name']].copy()
     vp[targets] = validation_predictions
     vp.to_csv(out / 'validation_predictions.csv', index=False)
+    if not evaluate_test:
+        return val_scores['macro_' + ('ST-RAE' if task == 'regression' else 'MCC')]
     # Only now load and evaluate the held-out labelled test split.
     test = pd.read_csv(data / task / 'test.csv')
     if not len(test):
@@ -207,6 +218,12 @@ def main(cfg):
     output[targets] = predictions
     output.to_csv(out / 'test_predictions.csv', index=False)
     print(f'Held-out test metrics: {test_scores}')
+
+
+@hydra.main(config_path='conf', config_name='config', version_base='1.3')
+def main(cfg):
+    run(cfg, Path(HydraConfig.get().runtime.output_dir))
+
 
 if __name__ == '__main__':
     main()

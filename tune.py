@@ -1,0 +1,91 @@
+"""Optuna hyperparameter search over the Hydra-configured fine-tuning pipeline.
+
+One study per (task, model, epoch); tuning uses validation scores only (the test split is never loaded).
+The study lives in persistent storage, so re-running the same command continues the same study.
+
+    python tune.py --model atom_jepa --task regression --trials 50 --epochs 20
+    optuna-dashboard sqlite:///runs/optuna/regression_atom_jepa_e20.db
+"""
+import argparse
+import json
+from pathlib import Path
+
+from hydra import compose, initialize
+import optuna
+from optuna.storages import RDBStorage
+try:  # Optuna >= 4.9
+    from optuna.storages import RetryHeartbeatStaleTrialCallback as Retry
+    RETRY = {'heartbeat_stale_trial_callback': Retry(max_retry=1)}
+except ImportError:
+    from optuna.storages import RetryFailedTrialCallback as Retry
+    RETRY = {'failed_trial_callback': Retry(max_retry=1)}
+
+# The previous main of finetune. But it now has on_epoch as an input for reporting validation scores to Optuna
+from finetune import run
+
+p = argparse.ArgumentParser()
+p.add_argument('--model', required=True, choices=['atom_jepa', 'morgan_mlp', 'rdkit_mlp', 'morgan_rdkit_mlp'])
+p.add_argument('--task', required=True, choices=['regression', 'classification'])
+p.add_argument('--trials', type=int, default=50, help='Trials to run in THIS invocation')
+p.add_argument('--epochs', type=int, default=20)
+p.add_argument('--sampler-seed', type=int, help='Seed for the Optuna sampler. Random/unseeded when not specified')
+p.add_argument('--device', default='cuda')
+args = p.parse_args()
+
+name = f'{args.task}_{args.model}_e{args.epochs}'
+out = Path('runs/optuna')
+
+out.mkdir(parents=True, exist_ok=True)
+initialize(config_path='conf', version_base='1.3')
+
+storage = RDBStorage(f'sqlite:///{out / name}.db', heartbeat_interval=60, grace_period=300, **RETRY)
+
+
+def objective(trial):
+    readout = trial.suggest_categorical('readout', ['linear', 'mlp'])
+    cfg = compose('config', overrides=[f'model={args.model}', f'task={args.task}',
+                                       f'readout={readout}', f'train.epochs={args.epochs}',
+                                       f'device={args.device}', 'seed=42'])
+
+    # Define-by-run: MLP options exist only when the MLP readout is chosen.
+    if readout == 'mlp':
+        cfg.readout.hidden_dim = trial.suggest_categorical('hidden_dim', [128, 256, 512, 1024])
+        cfg.readout.num_layers = trial.suggest_int('num_layers', 2, 4)
+        cfg.readout.dropout = trial.suggest_float('dropout', 0.0, 0.5)
+    if args.model == 'atom_jepa': # Atom-JEPA has a separate encoder learning rate, while the readout is always trained with the readout_lr.
+        cfg.model.encoder_lr = trial.suggest_float('encoder_lr', 1e-6, 1e-2, log=True)
+
+    # Batch size, readout learning rate, and weight decay are always tuned.
+    sizes = [4, 8, 16, 32] if args.model == 'atom_jepa' else [8, 16, 32, 64, 128, 256]
+    cfg.train.batch_size = trial.suggest_categorical('batch_size', sizes)
+    cfg.model.readout_lr = trial.suggest_float('readout_lr', 1e-4, 1e-1, log=True)
+    cfg.train.weight_decay = trial.suggest_float('weight_decay', 1e-6, 1e-0, log=True)
+
+    # Define a callback to report the validation score to Optuna after each epoch.
+    def on_epoch(epoch, score):
+        trial.report(score, epoch)
+
+    # Trial numbers are unique across jobs, so concurrent workers never share an output directory.
+    return run(cfg, out / name / f'trial_{trial.number:04d}',
+               on_epoch=on_epoch, evaluate_test=False)
+
+
+# Defines which hyperparameter optimizer to use, if we should maximize or minimize the score, and hwhere to save/load the study.
+study = optuna.create_study(
+    study_name=name,
+    direction='minimize' if args.task == 'regression' else 'maximize',
+    storage=storage, load_if_exists=True,
+    sampler=optuna.samplers.TPESampler(seed=args.sampler_seed)) # Seed for baysian optimization
+
+# Diverged runs (nonfinite loss/predictions) become failed trials instead of stopping the study.
+study.optimize(objective, n_trials=args.trials, catch=(RuntimeError,))
+
+done = [t for t in study.trials if t.state == optuna.trial.TrialState.COMPLETE]
+print(f'{len(study.trials)} trials in study, {len(done)} completed')
+if done:
+    print('Best value:', study.best_value)
+    print('Best params:', json.dumps(study.best_params, indent=2))
+if len(done) >= 2:
+    importances = optuna.importance.get_param_importances(study)
+    (out / f'{name}_importances.json').write_text(json.dumps(importances, indent=2))
+    print('Parameter importance:', json.dumps(importances, indent=2))
