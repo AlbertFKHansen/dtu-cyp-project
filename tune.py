@@ -5,6 +5,10 @@ The study lives in persistent storage, so re-running the same command continues 
 
     python tune.py --model atom_jepa --task regression --trials 50 --epochs 20
     optuna-dashboard sqlite:///runs/optuna/regression_atom_jepa_e20.db
+
+    To run a final evaluation on the test set with the best hyperparameters, add --final to the command line.
+    Uou can also run the final evaluation in a separate invocation, e.g. after tuning is complete:
+    python tune.py --model atom_jepa --task regression --trials 0 --epochs 20 --final
 """
 import argparse
 import json
@@ -30,6 +34,7 @@ p.add_argument('--trials', type=int, default=50, help='Trials to run in THIS inv
 p.add_argument('--epochs', type=int, default=20)
 p.add_argument('--sampler-seed', type=int, help='Seed for the Optuna sampler. Random/unseeded when not specified')
 p.add_argument('--device', default='cuda')
+p.add_argument('--final', action='store_true', help='Use the hyperparameters with the highest validation score on the test set for a final evaluation.')
 args = p.parse_args()
 
 name = f'{args.task}_{args.model}_e{args.epochs}'
@@ -41,7 +46,7 @@ initialize(config_path='conf', version_base='1.3')
 storage = RDBStorage(f'sqlite:///{out / name}.db', heartbeat_interval=60, grace_period=300, **RETRY)
 
 
-def objective(trial):
+def make_cfg(trial):
     readout = trial.suggest_categorical('readout', ['linear', 'mlp'])
     cfg = compose('config', overrides=[f'model={args.model}', f'task={args.task}',
                                        f'readout={readout}', f'train.epochs={args.epochs}',
@@ -72,12 +77,15 @@ def objective(trial):
     cfg.model.readout_lr = trial.suggest_float('readout_lr', 1e-4, 1e-2, log=True)
     cfg.train.weight_decay = trial.suggest_float('weight_decay', 1e-6, 1e-1, log=True)
 
+    return cfg
+
+
+def objective(trial):
     # Define a callback to report the validation score to Optuna after each epoch.
     def on_epoch(epoch, score):
         trial.report(score, epoch)
-
     # Trial numbers are unique across jobs, so concurrent workers never share an output directory.
-    return run(cfg, out / name / f'trial_{trial.number:04d}',
+    return run(make_cfg(trial), out / name / f'trial_{trial.number:04d}',
                on_epoch=on_epoch, evaluate_test=False)
 
 
@@ -90,6 +98,12 @@ study = optuna.create_study(
 
 # Diverged runs (nonfinite loss/predictions) become failed trials instead of stopping the study.
 study.optimize(objective, n_trials=args.trials, catch=(RuntimeError,))
+
+# Use the best trial to run a final evaluation on the test set
+if args.final:
+    best = study.best_trial
+    cfg = make_cfg(optuna.trial.FixedTrial(best.params))
+    run(cfg, out / name / f'final_trial_{best.number:03d}', evaluate_test=True)
 
 done = [t for t in study.trials if t.state == optuna.trial.TrialState.COMPLETE]
 print(f'{len(study.trials)} trials in study, {len(done)} completed')
