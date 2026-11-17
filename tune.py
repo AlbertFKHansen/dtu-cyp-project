@@ -47,19 +47,30 @@ def objective(trial):
                                        f'readout={readout}', f'train.epochs={args.epochs}',
                                        f'device={args.device}', 'seed=42'])
 
-    # Define-by-run: MLP options exist only when the MLP readout is chosen.
+
+    # morgan fingerprints have a few parameters to tune
+    if 'morgan' in cfg.model.get('featurizers', []):
+        cfg.model.morgan.radius = trial.suggest_int('morgan_radius', 1, 3) # Per atom neighbourhood radius (how many bonds out to include in the fingerprint)
+        cfg.model.morgan.n_bits = trial.suggest_categorical('morgan_n_bits', [512, 1024, 2048]) # length of hash encodings from neighbourhood. Effectively the same as onehot encoding but with hashes
+        cfg.model.morgan.use_counts = trial.suggest_categorical('morgan_use_counts', [True, False]) # count vs existence (e.g. if there are 3 Carbon in neighbourhood, its either 3 or 1 in the encoding)
+
+    # MLP options exist only when the MLP readout is chosen. (the alternative is a linear readout, which has no hyperparameters to tune)
     if readout == 'mlp':
         cfg.readout.hidden_dim = trial.suggest_categorical('hidden_dim', [128, 256, 512, 1024])
         cfg.readout.num_layers = trial.suggest_int('num_layers', 2, 4)
         cfg.readout.dropout = trial.suggest_float('dropout', 0.0, 0.5)
-    if args.model == 'atom_jepa': # Atom-JEPA has a separate encoder learning rate, while the readout is always trained with the readout_lr.
-        cfg.model.encoder_lr = trial.suggest_float('encoder_lr', 1e-6, 1e-2, log=True)
 
-    # Batch size, readout learning rate, and weight decay are always tuned.
+    # Atom-JEPA has a separate encoder learning rate, while the readout is always trained with the readout_lr.
+    if args.model == 'atom_jepa':
+        cfg.model.encoder_lr = trial.suggest_float('encoder_lr', 1e-6, 1e-4, log=True)
+
+    # Batch size, readout learning rate, gradient clip, and weight decay are always tuned.
     sizes = [4, 8, 16, 32] if args.model == 'atom_jepa' else [8, 16, 32, 64, 128, 256]
     cfg.train.batch_size = trial.suggest_categorical('batch_size', sizes)
-    cfg.model.readout_lr = trial.suggest_float('readout_lr', 1e-4, 1e-1, log=True)
-    cfg.train.weight_decay = trial.suggest_float('weight_decay', 1e-6, 1e-0, log=True)
+    clip = [0.1, 10.0] if args.model == 'atom_jepa' else [1.0, 100.0] # we do x0.1 and x10.0 of the defaults
+    cfg.train.grad_clip = trial.suggest_float('grad_clip', clip[0], clip[1], log=True)
+    cfg.model.readout_lr = trial.suggest_float('readout_lr', 1e-4, 1e-2, log=True)
+    cfg.train.weight_decay = trial.suggest_float('weight_decay', 1e-6, 1e-1, log=True)
 
     # Define a callback to report the validation score to Optuna after each epoch.
     def on_epoch(epoch, score):
