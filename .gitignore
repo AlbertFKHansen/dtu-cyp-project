@@ -1,0 +1,10 @@
+data/
+outputs/
+runs/classification/
+runs/regression/
+runs/optuna/*.json
+runs/optuna/*/trial_*
+
+.*
+!.gitignore
+__*
