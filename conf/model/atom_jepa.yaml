@@ -11,6 +11,9 @@ model:
   freeze_encoder: false   # true trains only the readout head
   encoder_lr: 1.0e-5
   readout_lr: 1.0e-3
+  # Conformer counts restricted by generated cache, see prepare_data.py
+  train_conformers: 1     # Data augmentation during training
+  eval_conformers: 1
 
 train:
   epochs: 20

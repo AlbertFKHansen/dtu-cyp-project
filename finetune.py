@@ -78,7 +78,6 @@ def predict(model, loader, task, mean, std):
         raise RuntimeError('Nonfinite predictions')
     return values
 
-
 def train_torch(cfg, train, val, targets, task, data, out, on_epoch=None):
     """Trains a torch model with the epoch loop; returns a function frame -> predictions.
 
@@ -136,13 +135,32 @@ def train_torch(cfg, train, val, targets, task, data, out, on_epoch=None):
     model.load_state_dict(saved['model'])
     mean, std = saved['mean'], saved['std']
     print(f'Best epoch: {saved["epoch"]}', flush=True)
-    return lambda frame: predict(model, model.loader(frame, targets, batch_size), task, mean, std)
+
+    # Returns a function frame -> predictions, optionally averaging over multiple conformers.
+    def predict_frame(frame, conformer_count=1):
+        if conformer_count == 1:
+            loader = model.loader(frame, targets, batch_size)
+            return predict(model, loader, task, mean, std)
+
+        predictions = []
+        for index in range(conformer_count):
+            loader = model.loader(
+                frame, targets, batch_size,
+                conformer_index=index, conformer_count=conformer_count,
+            )
+            predictions.append(predict(model, loader, task, mean, std))
+
+        return np.stack(predictions, axis=0).mean(axis=0)
+
+    return predict_frame
+
+    #return lambda frame: predict(model, model.loader(frame, targets, batch_size), task, mean, std)
 
 
 def cfg_dict(cfg):
     return OmegaConf.to_container(cfg, resolve=True)
 
-def run(cfg, out, on_epoch=None, evaluate_test=True):
+def run(cfg, out, on_epoch=None):
     """Train and evaluate one configuration, writing all artifacts to `out`.
 
     With evaluate_test=False (hyperparameter tuning) the test split is never loaded and the
@@ -186,6 +204,7 @@ def run(cfg, out, on_epoch=None, evaluate_test=True):
                                 for name in ['train', 'val', 'test']})
     (out / 'config.json').write_text(json.dumps(config, indent=2))
     frame[['Molecule_Name', 'key', 'split']].to_csv(out / 'split.csv', index=False)
+
     # Sanity baseline fitted on training labels only.
     baseline = np.tile(train[targets].mean().to_numpy(), (len(val), 1))
     (out / 'baseline_metrics.json').write_text(json.dumps(metrics(val, baseline, targets, task), indent=2))
@@ -196,14 +215,24 @@ def run(cfg, out, on_epoch=None, evaluate_test=True):
         predict_frame = model.predict
     else:
         predict_frame = train_torch(cfg, train, val, targets, task, data, out, on_epoch)
+
     validation_predictions = predict_frame(val)
     val_scores = metrics(val, validation_predictions, targets, task)
     (out / 'validation_metrics.json').write_text(json.dumps(val_scores, indent=2))
     vp = val[['SMILES', 'Molecule_Name']].copy()
     vp[targets] = validation_predictions
     vp.to_csv(out / 'validation_predictions.csv', index=False)
-    if not evaluate_test:
+
+    # For Atom-JEPA, average over conformers
+    if cfg.model.type == 'atom_jepa' and cfg.model.eval_conformers > 1:
+        count = cfg.model.eval_conformers
+        averaged = predict_frame(val, conformer_count=count)
+        averaged_scores = metrics(val, averaged, targets, task)
+        (out/f'validation_metrics_{count}conformers.json').write_text(json.dumps(averaged_scores, indent=2))
+
+    if not cfg.evaluate_test:
         return val_scores['macro_' + ('ST-RAE' if task == 'regression' else 'MCC')]
+
     # Only now load and evaluate the held-out labelled test split.
     test = pd.read_csv(data / task / 'test.csv')
     if not len(test):
