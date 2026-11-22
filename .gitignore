@@ -5,6 +5,10 @@ runs/regression/
 runs/optuna/*.json
 runs/optuna/*/trial_*
 
+multirun/*
+runs/*
+sketchpad.ipynb
+
 .*
 !.gitignore
 __*
