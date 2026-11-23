@@ -79,7 +79,7 @@ def make_cfg(trial):
         cfg.model.encoder_lr = trial.suggest_float('encoder_lr', 1e-7, 1e-4, log=True)
 
     # Batch size, readout learning rate, gradient clip, and weight decay are always tuned.
-    sizes = [2, 16] if args.model == 'atom_jepa' else [4, 64]
+    sizes = [8, 16] if args.model == 'atom_jepa' else [8, 64]
     cfg.train.batch_size = trial.suggest_int('batch_size', sizes[0], sizes[1])
     cfg.train.grad_clip = trial.suggest_float('grad_clip', 0.1, 100.0, log=True)
     cfg.model.readout_lr = trial.suggest_float('readout_lr', 1e-6, 1e-1, log=True)
