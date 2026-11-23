@@ -95,9 +95,35 @@ def train_torch(cfg, train, val, targets, task, data, out, on_epoch=None):
                            device=model.device).clamp_min(1e-6)
     batch_size = cfg.train.batch_size
     train_loader = model.loader(train, targets, batch_size, shuffle=True)
-    val_loader = model.loader(val, targets, batch_size)
+
+    max_conformers = cfg.model.eval_conformers if cfg.model.type == 'atom_jepa' else 1
+    if max_conformers < 1:
+        raise ValueError('eval_conformers must be positive')
+
+    metric_key = 'macro_ST-RAE' if task == 'regression' else 'macro_MCC'
+
+    # Generator for iterating over num val conformers, yielding (count, predictions) for each count.
+    def predictions_by_count(frame):
+        if max_conformers == 1:
+            loader = model.loader(frame, targets, batch_size)
+            yield 1, predict(model, loader, task, mean, std)
+            return
+
+        total = None
+        for index in range(max_conformers):
+            loader = model.loader(
+                frame, targets, batch_size,
+                conformer_index=index, conformer_count=max_conformers,
+            )
+            prediction = predict(model, loader, task, mean, std)
+            total = prediction.copy() if total is None else total + prediction
+            count = index + 1
+            yield count, total / count
+
     optimizer = torch.optim.AdamW(model.param_groups(), weight_decay=cfg.train.weight_decay)
-    best = float('inf')
+
+    best_by_count = {}
+
     for epoch in range(1, cfg.train.epochs + 1):
         model.train()
         loss_sum, observed = 0., 0
@@ -116,46 +142,67 @@ def train_torch(cfg, train, val, targets, task, data, out, on_epoch=None):
             n = int(torch.isfinite(y).sum())
             loss_sum += loss.item() * n
             observed += n
-        score = metrics(val, predict(model, val_loader, task, mean, std), targets, task)
-        primary = score['macro_ST-RAE' if task == 'regression' else 'macro_MCC']
-        if primary is None:
-            raise ValueError('Validation metric undefined; check endpoint coverage and split')
-        selection = primary if task == 'regression' else -primary
-        record = {'epoch': epoch, 'train_loss': loss_sum / observed, **score}
+
+        # Evaluate predictions for each number of conformers
+        scores_by_count = {}
+        for count, predictions in predictions_by_count(val):
+            score = metrics(val, predictions, targets, task)
+            value = score[metric_key]
+            if value is None or not np.isfinite(value):
+                raise ValueError(f'Undefined {metric_key} for {count} conformers')
+
+            scores_by_count[count] = score
+            previous = best_by_count.get(count)
+            improved = previous is None or (
+                value < previous['score'] if task == 'regression'
+                else value > previous['score']
+            )
+
+            # best.pt for num conformers = max_conformers, best_1conformers.pt for num conformers = 1, etc.
+            if improved:
+                filename = 'best.pt' if count == max_conformers else f'best_{count}conformers.pt'
+                torch.save({
+                    'model': model.state_dict(),
+                    'mean': mean,
+                    'std': std,
+                    'epoch': epoch,
+                    'config': cfg_dict(cfg),
+                    'eval_conformers': count,
+                }, out / filename)
+                best_by_count[count] = {
+                    'epoch': epoch,
+                    'score': value,
+                    'checkpoint': filename,
+                }
+
+        primary_score = scores_by_count[max_conformers]
+        record = {
+            'epoch': epoch,
+            'train_loss': loss_sum / observed,
+            **primary_score,
+            'validation_by_conformer_count': scores_by_count,
+        }
         with (out / 'history.jsonl').open('a') as f:
             f.write(json.dumps(record) + '\n')
         print(json.dumps(record), flush=True)
+
         if on_epoch is not None:
-            on_epoch(epoch, primary)  # may raise optuna.TrialPruned
-        if selection < best:
-            best = selection
-            torch.save({'model': model.state_dict(), 'mean': mean, 'std': std,
-                        'epoch': epoch, 'config': cfg_dict(cfg)}, out / 'best.pt')
+            on_epoch(epoch, primary_score[metric_key])
+
     saved = torch.load(out / 'best.pt', map_location=model.device, weights_only=True)
     model.load_state_dict(saved['model'])
     mean, std = saved['mean'], saved['std']
     print(f'Best epoch: {saved["epoch"]}', flush=True)
 
-    # Returns a function frame -> predictions, optionally averaging over multiple conformers.
-    def predict_frame(frame, conformer_count=1):
-        if conformer_count == 1:
-            loader = model.loader(frame, targets, batch_size)
-            return predict(model, loader, task, mean, std)
+    (out / 'best_by_conformer_count.json').write_text(
+        json.dumps(best_by_count, indent=2),
+        encoding='utf-8',
+    )
 
-        predictions = []
-        for index in range(conformer_count):
-            loader = model.loader(
-                frame, targets, batch_size,
-                conformer_index=index, conformer_count=conformer_count,
-            )
-            predictions.append(predict(model, loader, task, mean, std))
-
-        return np.stack(predictions, axis=0).mean(axis=0)
+    def predict_frame(frame):
+        return list(predictions_by_count(frame))[-1][1]
 
     return predict_frame
-
-    #return lambda frame: predict(model, model.loader(frame, targets, batch_size), task, mean, std)
-
 
 def cfg_dict(cfg):
     return OmegaConf.to_container(cfg, resolve=True)
@@ -222,13 +269,6 @@ def run(cfg, out, on_epoch=None):
     vp = val[['SMILES', 'Molecule_Name']].copy()
     vp[targets] = validation_predictions
     vp.to_csv(out / 'validation_predictions.csv', index=False)
-
-    # For Atom-JEPA, average over conformers
-    if cfg.model.type == 'atom_jepa' and cfg.model.eval_conformers > 1:
-        count = cfg.model.eval_conformers
-        averaged = predict_frame(val, conformer_count=count)
-        averaged_scores = metrics(val, averaged, targets, task)
-        (out/f'validation_metrics_{count}conformers.json').write_text(json.dumps(averaged_scores, indent=2))
 
     if not cfg.evaluate_test:
         return val_scores['macro_' + ('ST-RAE' if task == 'regression' else 'MCC')]
