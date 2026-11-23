@@ -99,6 +99,8 @@ def train_torch(cfg, train, val, targets, task, data, out, on_epoch=None):
     val_loader = model.loader(val, targets, batch_size)
     optimizer = torch.optim.AdamW(model.param_groups(), weight_decay=cfg.train.weight_decay)
     best = float('inf')
+    patience = cfg.train.get('patience', 0)
+    stale = 0
     for epoch in range(1, cfg.train.epochs + 1):
         model.train()
         loss_sum, observed = 0., 0
@@ -130,8 +132,15 @@ def train_torch(cfg, train, val, targets, task, data, out, on_epoch=None):
             on_epoch(epoch, primary)  # may raise optuna.TrialPruned
         if selection < best:
             best = selection
+            stale = 0
             torch.save({'model': model.state_dict(), 'mean': mean, 'std': std,
                         'epoch': epoch, 'config': cfg_dict(cfg)}, out / 'best.pt')
+        else:
+            stale +=1
+            if patience and stale >= patience:
+                print(f'Early stopping at epoch {epoch} (no improvement for {patience} epochs)', flush=True)
+                break
+
     saved = torch.load(out / 'best.pt', map_location=model.device, weights_only=True)
     model.load_state_dict(saved['model'])
     mean, std = saved['mean'], saved['std']
