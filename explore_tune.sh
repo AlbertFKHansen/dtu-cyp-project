@@ -1,19 +1,19 @@
-#BSUB -q gpuv100
+#BSUB -q gpua100
 #BSUB -J explore_tune
 #BSUB -n 6
 #BSUB -R "span[hosts=1]"
-#BSUB -R "rusage[mem=5GB]"
-#BSUB -M 6GB
+#BSUB -R "rusage[mem=2GB]"
+#BSUB -M 3GB
 ##BSUB -R "select[gpu32gb]"
 #BSUB -gpu "num=1:mode=shared"
-#BSUB -W 12:00
+#BSUB -W 16:00
 #BSUB -o outputs/explore_tune_%J.out
 #BSUB -e outputs/explore_tune_%J.err
 set -euo pipefail
 
 MODEL="${MODEL:-atom_jepa}"
 TASK="${TASK:-regression}"
-TRIALS="${TRIALS:-50}"
+TRIALS="${TRIALS:-10}"
 EPOCHS="${EPOCHS:-20}"
 WORKERS=5
 
@@ -65,4 +65,4 @@ for p in "${pids[@]}"; do wait "$p"; done
 
 python combine.py --pattern "runs/optuna/${TASK}_${MODEL}_explore_*.db" --output "runs/optuna/${TASK}_${MODEL}_all.db"
 
-python tune.py --model "$MODEL" --task "$TASK" --trials "$TRIALS" --epochs "$EPOCHS" --final --name "$TASK"_"$MODEL"_all
+python tune.py --model "$MODEL" --task "$TASK" --trials "$TRIALS" --epochs "$EPOCHS" --final --name "${TASK}_${MODEL}_all"
