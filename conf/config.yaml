@@ -12,6 +12,9 @@ seed: 42
 device: cuda
 evaluate_test: true     # Evaluate on test set after training (if available)
 
+train:
+  patience: 0  # 0 disables early stopping
+
 hydra:
   run:
     dir: runs/${task}/${model.name}/${now:%Y-%m-%d_%H-%M-%S}
