@@ -13,7 +13,8 @@ class Conformers(Dataset):
         self.folder = folder
         self.y = frame.reindex(columns=targets).to_numpy(dtype=np.float32)
         self.count = count
-        self.index = index # None == select randomly when reading
+        self.index = index
+        self.cycle_slot = 0
 
 
     def __len__(self):
@@ -26,14 +27,16 @@ class Conformers(Dataset):
                 positions = positions[None, :, :]
             if self.count > len(positions):
                 raise ValueError(f'{self.frame.iloc[i].key}: requested {self.count} conformers, but the cache contains {len(positions)}')
-            idx = self.index
-            # Selects randomly [0, conformer_count)
-            if idx is None:
-                idx = np.random.randint(self.count)
+
+            # For index = None, we cycle the train conformers across epochs.
+            idx = self.cycle_slot if self.index is None else self.index
 
             return {'atomic_numbers': torch.tensor(d['z'], dtype=torch.long),
                     'node_coordinates': torch.tensor(positions[idx], dtype=torch.float32),
                     'y': torch.tensor(self.y[i])}
+
+    def set_epoch(self, epoch_index):
+        self.cycle_slot = epoch_index % self.count
 
 
 class AtomJEPAModel(nn.Module):
@@ -42,9 +45,14 @@ class AtomJEPAModel(nn.Module):
         self.cfg, self.folder = cfg, data_dir / 'conformers'
         self.encoder = AtomJEPA.from_pretrained(cfg.checkpoint, device=device,
                                                 precision=cfg.precision, cuequivariance=False)
-        self.encoder.set_grad_checkpointing(not cfg.freeze_encoder)
-        self.encoder.requires_grad_(not cfg.freeze_encoder)
+        self.set_encoder_frozen(cfg.freeze_encoder or cfg.freeze_encoder_epochs > 0)
         self.readout = build_readout(readout, self.encoder.embedding_dim, n_targets).to(self.encoder.device)
+
+    def set_encoder_frozen(self, frozen):
+        self.encoder_frozen = frozen
+        self.encoder.requires_grad_(not frozen)
+        self.encoder.set_grad_checkpointing(not frozen)
+        self.encoder.train(self.training and not frozen)
 
     @property
     def device(self):
@@ -52,7 +60,7 @@ class AtomJEPAModel(nn.Module):
 
     def train(self, mode=True):
         super().train(mode)
-        if self.cfg.freeze_encoder:
+        if self.encoder_frozen:
             self.encoder.eval()
         return self
 
@@ -67,10 +75,13 @@ class AtomJEPAModel(nn.Module):
         return DataLoader(dataset, batch_size=batch_size,
                           shuffle=shuffle, collate_fn=self.encoder.collate, num_workers=0)
 
+    def encoder_param_group(self):
+        return {"params": list(self.encoder.parameters()), "lr": self.cfg.encoder_lr}
+
     def param_groups(self):
-        groups = [{'params': list(self.readout.parameters()), 'lr': self.cfg.readout_lr}]
-        if not self.cfg.freeze_encoder:
-            groups.append({'params': list(self.encoder.parameters()), 'lr': self.cfg.encoder_lr})
+        groups = [{"params": list(self.readout.parameters()), "lr": self.cfg.readout_lr}]
+        if not self.encoder_frozen:
+            groups.append(self.encoder_param_group())
         return groups
 
     def forward(self, batch):

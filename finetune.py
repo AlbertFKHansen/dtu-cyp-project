@@ -84,6 +84,18 @@ def train_torch(cfg, train, val, targets, task, data, out, on_epoch=None):
     on_epoch(epoch, primary_validation_score) is called after every epoch (used for pruning)."""
     if cfg.train.epochs < 1 or cfg.train.batch_size < 1:
         raise ValueError('epochs and batch_size must be positive')
+
+    warmup = 0
+    if cfg.model.type == "atom_jepa":
+        warmup = cfg.model.freeze_encoder_epochs
+    if not 0 <= warmup < cfg.train.epochs:
+        raise ValueError("Frozen warm-up must leave at least one joint-training epoch")
+    if warmup and cfg.model.freeze_encoder:
+        raise ValueError("Choose EITHER permanent freezing OR frozen warm-up")
+
+    patience = cfg.train.get("patience", 0)
+    stale = 0
+
     model = MODELS[cfg.model.type](cfg.model, cfg.readout, len(targets), data, cfg.device)
     model.fit_preprocessing(train)  # Feature scaling etc. is fitted on the training split ONLY.
     mean = torch.zeros(len(targets), device=model.device)
@@ -103,17 +115,17 @@ def train_torch(cfg, train, val, targets, task, data, out, on_epoch=None):
     metric_key = 'macro_ST-RAE' if task == 'regression' else 'macro_MCC'
 
     # Generator for iterating over num val conformers, yielding (count, predictions) for each count.
-    def predictions_by_count(frame):
-        if max_conformers == 1:
+    def predictions_by_count(frame, limit):
+        if limit == 1:
             loader = model.loader(frame, targets, batch_size)
             yield 1, predict(model, loader, task, mean, std)
             return
 
         total = None
-        for index in range(max_conformers):
+        for index in range(limit):
             loader = model.loader(
                 frame, targets, batch_size,
-                conformer_index=index, conformer_count=max_conformers,
+                conformer_index=index, conformer_count=limit,
             )
             prediction = predict(model, loader, task, mean, std)
             total = prediction.copy() if total is None else total + prediction
@@ -123,10 +135,23 @@ def train_torch(cfg, train, val, targets, task, data, out, on_epoch=None):
     optimizer = torch.optim.AdamW(model.param_groups(), weight_decay=cfg.train.weight_decay)
 
     best_by_count = {}
+    best_selection = None
+    def selection_key(entry):
+        score = entry["score"]
+        return (score if task == "regression" else -score, entry["eval_conformers"])
 
     for epoch in range(1, cfg.train.epochs + 1):
+        # Checks
+        if cfg.model.type == 'atom_jepa':
+            train_loader.dataset.set_epoch(epoch - 1)
+        if warmup and epoch == warmup + 1:
+            model.set_encoder_frozen(False)
+            optimizer.add_param_group(model.encoder_param_group())
+            print(f"Unfroze encoder at epoch {epoch}", flush=True)
+        # Enter train mode
         model.train()
         loss_sum, observed = 0., 0
+        # Training loop
         for batch in train_loader:
             y = batch['y'].to(model.device)
             loss = masked_loss(model(batch).float(), y, task, mean, std)
@@ -143,64 +168,90 @@ def train_torch(cfg, train, val, targets, task, data, out, on_epoch=None):
             loss_sum += loss.item() * n
             observed += n
 
-        # Evaluate predictions for each number of conformers
+        # Validation
         scores_by_count = {}
-        for count, predictions in predictions_by_count(val):
+        for count, predictions in predictions_by_count(val, max_conformers):
             score = metrics(val, predictions, targets, task)
             value = score[metric_key]
             if value is None or not np.isfinite(value):
-                raise ValueError(f'Undefined {metric_key} for {count} conformers')
+                raise ValueError(f"Undefined {metric_key} for {count} conformers")
 
             scores_by_count[count] = score
+            candidate = {
+                "epoch": epoch,
+                "score": value,
+                "eval_conformers": count,
+            }
             previous = best_by_count.get(count)
-            improved = previous is None or (
-                value < previous['score'] if task == 'regression'
-                else value > previous['score']
-            )
+            if previous is None or selection_key(candidate) < selection_key(previous):
+                best_by_count[count] = candidate
 
-            # best.pt for num conformers = max_conformers, best_1conformers.pt for num conformers = 1, etc.
-            if improved:
-                filename = 'best.pt' if count == max_conformers else f'best_{count}conformers.pt'
-                torch.save({
-                    'model': model.state_dict(),
-                    'mean': mean,
-                    'std': std,
-                    'epoch': epoch,
-                    'config': cfg_dict(cfg),
-                    'eval_conformers': count,
-                }, out / filename)
-                best_by_count[count] = {
-                    'epoch': epoch,
-                    'score': value,
-                    'checkpoint': filename,
-                }
-
-        primary_score = scores_by_count[max_conformers]
-        record = {
-            'epoch': epoch,
-            'train_loss': loss_sum / observed,
-            **primary_score,
-            'validation_by_conformer_count': scores_by_count,
+        # Write line to history.jsonl, and save best.pt if this epoch is the best so far.
+        epoch_count = min(
+            scores_by_count,
+            key=lambda count: selection_key({
+                "score": scores_by_count[count][metric_key],
+                "eval_conformers": count,
+            }),
+        )
+        primary_score = scores_by_count[epoch_count]
+        epoch_selection = {
+            "epoch": epoch,
+            "score": primary_score[metric_key],
+            "eval_conformers": epoch_count,
         }
-        with (out / 'history.jsonl').open('a') as f:
-            f.write(json.dumps(record) + '\n')
+        if cfg.model.type == "atom_jepa":
+            epoch_selection["encoder_frozen"] = model.encoder_frozen
+
+        previous_best = best_selection
+        if previous_best is None or selection_key(epoch_selection) < selection_key(previous_best):
+            best_selection = epoch_selection
+            torch.save({
+                "model": model.state_dict(),
+                "mean": mean,
+                "std": std,
+                "config": cfg_dict(cfg),
+                **best_selection,
+            }, out / "best.pt")
+
+        # Patience tracks strict score improvement, so only 0-index used.
+        score_improved = (
+            previous_best is None
+            or selection_key(epoch_selection)[0] < selection_key(previous_best)[0]
+        )
+        if epoch > warmup:
+            stale = 0 if score_improved else stale + 1
+
+        record = {
+            "epoch": epoch,
+            "train_loss": loss_sum / observed,
+            **primary_score,
+            "selected_eval_conformers": epoch_count,
+            "validation_by_conformer_count": scores_by_count,
+        }
+        if cfg.model.type == "atom_jepa":
+            record["encoder_frozen"] = model.encoder_frozen
+        with (out / "history.jsonl").open("a") as f:
+            f.write(json.dumps(record) + "\n")
         print(json.dumps(record), flush=True)
 
         if on_epoch is not None:
             on_epoch(epoch, primary_score[metric_key])
+        if patience and stale >= patience and epoch > warmup:
+            print(f"Early stopping at epoch {epoch} after {stale} stale epochs", flush=True)
+            break
 
-    saved = torch.load(out / 'best.pt', map_location=model.device, weights_only=True)
-    model.load_state_dict(saved['model'])
-    mean, std = saved['mean'], saved['std']
-    print(f'Best epoch: {saved["epoch"]}', flush=True)
+    saved = torch.load(out / "best.pt", map_location=model.device, weights_only=True)
+    model.load_state_dict(saved["model"])
+    mean, std = saved["mean"], saved["std"]
+    selected_count = saved["eval_conformers"]
+    print(f'Best epoch: {saved["epoch"]}, validation conformers: {selected_count}', flush=True)
 
-    (out / 'best_by_conformer_count.json').write_text(
-        json.dumps(best_by_count, indent=2),
-        encoding='utf-8',
-    )
+    (out / "best_by_conformer_count.json").write_text(json.dumps(best_by_count, indent=2), encoding="utf-8")
+    (out / "best_selection.json").write_text(json.dumps(best_selection, indent=2), encoding="utf-8")
 
     def predict_frame(frame):
-        return list(predictions_by_count(frame))[-1][1]
+        return list(predictions_by_count(frame, selected_count))[-1][1]
 
     return predict_frame
 

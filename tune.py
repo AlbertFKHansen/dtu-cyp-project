@@ -38,8 +38,9 @@ p.add_argument('--epochs', type=int, default=20)
 p.add_argument('--sampler-seed', type=int, help='Seed for the Optuna sampler. Random/unseeded when not specified')
 p.add_argument('--device', default='cuda')
 p.add_argument('--final', action='store_true', help='Use the hyperparameters with the highest validation score on the test set for a final evaluation.')
-p.add_argument('--train-conformers', type=int, choices=[1, 5], default=1)
+p.add_argument('--eval-conformers', type=int, choices=[1, 5], default=1)
 p.add_argument('--name', default=None, help='Optional name for the study. If not specified, a name is generated from the task, model, and epochs.')
+p.add_argument("--patience", type=int, default=10, help="Patience for early stopping. 0 disables early stopping.")
 
 args = p.parse_args()
 
@@ -62,7 +63,8 @@ def make_cfg(trial, evaluate_test=False):
     readout = trial.suggest_categorical('readout', ['mlp']) # We have decided to only use mlp and not linear
     cfg = compose('config', overrides=[f'model={args.model}', f'task={args.task}',
                                        f'readout={readout}', f'train.epochs={args.epochs}',
-                                       f'device={args.device}', 'seed=42'])
+                                       f'device={args.device}', f'train.patience={args.patience}',
+                                       'seed=42'])
     cfg.evaluate_test = evaluate_test
 
     # morgan fingerprints have a few parameters to tune
@@ -80,14 +82,14 @@ def make_cfg(trial, evaluate_test=False):
     if args.model == 'atom_jepa':
         # Atom-JEPA has a separate encoder learning rate, while the readout is always trained with the readout_lr.
         cfg.model.encoder_lr = trial.suggest_float('encoder_lr', 1e-7, 1e-4, log=True)
+        cfg.model.freeze_encoder = False # For now..
+        cfg.model.freeze_encoder_epochs = trial.suggest_int('freeze_encoder_epochs', 0, min(10, args.epochs - 1)) # Frozen warmup before joint training, 0 = disabled
         # For Atom-JEPA, we can also tune train and eval conformer counts.
-        #cfg.model.train_conformers = trial.suggest_categorical('train_conformers', [1, 5])
-        #cfg.model.eval_conformers = trial.suggest_categorical('eval_conformers', [1, 5])
-        cfg.model.train_conformers = args.train_conformers
-        cfg.model.eval_conformers = 1
+        cfg.model.train_conformers = trial.suggest_categorical('train_conformers', [1,2,3,4,5])
+        cfg.model.eval_conformers = args.eval_conformers
 
     # Batch size, readout learning rate, gradient clip, and weight decay are always tuned.
-    sizes = [2, 16] if args.model == 'atom_jepa' else [4, 64]
+    sizes = [2, 16] if args.model == 'atom_jepa' else [8, 64]
     cfg.train.batch_size = trial.suggest_int('batch_size', sizes[0], sizes[1])
     cfg.train.grad_clip = trial.suggest_float('grad_clip', 0.1, 100.0, log=True)
     cfg.model.readout_lr = trial.suggest_float('readout_lr', 1e-6, 1e-1, log=True)
@@ -100,9 +102,9 @@ def objective(trial):
     # Define a callback to report the validation score to Optuna after each epoch.
     def on_epoch(epoch, score):
         trial.report(score, epoch)
-    # Trial numbers are unique across jobs, so concurrent workers never share an output directory.
+        # Trial numbers are unique across jobs, so concurrent workers never share an output directory.
     return run(make_cfg(trial), out / name / f'trial_{trial.number:04d}',
-               on_epoch=on_epoch)
+            on_epoch=on_epoch)
 
 
 # Defines which hyperparameter optimizer to use, if we should maximize or minimize the score, and hwhere to save/load the study.
