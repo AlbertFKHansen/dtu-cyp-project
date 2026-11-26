@@ -48,8 +48,6 @@ if args.name:
     name = args.name
 else:
     name = f'{args.task}_{args.model}_e{args.epochs}'
-    if args.model == 'atom_jepa':
-        name += f'_tconf{args.train_conformers}'
 
 out = Path('runs/optuna')
 
