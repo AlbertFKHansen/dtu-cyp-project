@@ -39,6 +39,7 @@ p.add_argument('--sampler-seed', type=int, help='Seed for the Optuna sampler. Ra
 p.add_argument('--device', default='cuda')
 p.add_argument('--final', action='store_true', help='Use the hyperparameters with the highest validation score on the test set for a final evaluation.')
 p.add_argument('--name', default=None, help='Optional name for the study. If not specified, a name is generated from the task, model, and epochs.')
+p.add_argument('--patience', type=int, default=4, help='Stop a trial after this many epochs without improvement (0 = off)')
 
 args = p.parse_args()
 
@@ -59,7 +60,7 @@ def make_cfg(trial):
     readout = trial.suggest_categorical('readout', ['mlp']) # We have decided to only use mlp and not linear
     cfg = compose('config', overrides=[f'model={args.model}', f'task={args.task}',
                                        f'readout={readout}', f'train.epochs={args.epochs}',
-                                       f'device={args.device}', 'seed=42'])
+                                       f'device={args.device}', 'seed=42', f'+train.patience={args.patience}'])
 
 
     # morgan fingerprints have a few parameters to tune
