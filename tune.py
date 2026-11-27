@@ -31,7 +31,7 @@ except ImportError:
 from finetune import run
 
 p = argparse.ArgumentParser()
-p.add_argument('--model', required=True, choices=['atom_jepa', 'morgan_mlp', 'rdkit_mlp', 'morgan_rdkit_mlp'])
+p.add_argument('--model', required=True, choices=['atom_jepa', 'atom_jepa_bio', 'morgan_mlp', 'rdkit_mlp', 'morgan_rdkit_mlp'])
 p.add_argument('--task', required=True, choices=['regression', 'classification'])
 p.add_argument('--trials', type=int, default=50, help='Trials to run in THIS invocation')
 p.add_argument('--epochs', type=int, default=20)
