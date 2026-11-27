@@ -27,6 +27,7 @@ def main() -> int:
     args = ap.parse_args()
 
     out = Path(args.output)
+    study_name = out.stem
     if out.exists():
         if not args.overwrite:
             sys.exit(f"{out} exists; use --overwrite")
@@ -44,7 +45,7 @@ def main() -> int:
         for s in optuna.study.get_all_study_summaries(src_url):
             study = optuna.load_study(study_name=s.study_name, storage=src_url)
             dst = optuna.create_study(
-                study_name=s.study_name,
+                study_name=study_name,
                 storage=dst_url,
                 directions=study.directions,
                 load_if_exists=True,
