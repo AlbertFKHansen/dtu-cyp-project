@@ -7,7 +7,7 @@ runs/optuna/*/trial_*
 
 multirun/*
 runs/*
-sketchpad.ipynb
+*.ipynb
 
 .*
 !.gitignore
