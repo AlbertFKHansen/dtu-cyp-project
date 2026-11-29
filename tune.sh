@@ -10,9 +10,8 @@
 #BSUB -e outputs/tune_%J.err
 set -euo pipefail
 
-# Choose the model, task and budget at submission (LSF only passes variables given with -env):
-#   bsub -env "MODEL=morgan_rdkit_mlp, TASK=classification, TRIALS=100" < tune.sh
-# MODEL: atom_jepa | morgan_mlp | rdkit_mlp | morgan_rdkit_mlp   (LightGBM is not supported by tune.py)
+# Export the model, task and budget before submitting with: bsub < tune.sh
+# MODEL: atom_jepa | atom_jepa_bio | morgan_mlp | rdkit_mlp | morgan_rdkit_mlp
 # TASK: regression | classification
 # TRIALS: trials to run in THIS job (default 50). Submitting the same MODEL/TASK/EPOCHS again
 #         continues the same study and extends the study where it left off.
@@ -31,7 +30,7 @@ export OMP_NUM_THREADS=4
 export MKL_NUM_THREADS=4
 # Keep Hugging Face cache consistent with the pre-download command in README.
 export HF_HOME="${HF_HOME:-$PWD/.hf_cache}"
-case "$MODEL" in atom_jepa | morgan_mlp | rdkit_mlp | morgan_rdkit_mlp) ;; *)
+case "$MODEL" in atom_jepa | atom_jepa_bio | morgan_mlp | rdkit_mlp | morgan_rdkit_mlp) ;; *)
     echo "Unknown or unsupported MODEL=$MODEL" >&2
     exit 2
     ;;

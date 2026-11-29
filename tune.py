@@ -41,13 +41,23 @@ p.add_argument('--final', action='store_true', help='Use the hyperparameters wit
 p.add_argument('--eval-conformers', type=int, choices=[1, 5], default=1)
 p.add_argument('--name', default=None, help='Optional name for the study. If not specified, a name is generated from the task, model, and epochs.')
 p.add_argument("--patience", type=int, default=10, help="Patience for early stopping. 0 disables early stopping.")
+p.add_argument('--focused-jepa', action='store_true', help='Focus search space for JEPA fine tuning.')
+p.add_argument('--precision', choices=['bf16', 'fp32', 'auto'], help='Override Atom-JEPA precision.')
+p.add_argument('--timeout-hours', type=float)
 
 args = p.parse_args()
+is_jepa = args.model in ('atom_jepa', 'atom_jepa_bio')
+if args.focused_jepa and (not is_jepa or args.task != 'classification'):
+    p.error('focused-jepa requires an Atom-JEPA model and the classification task')
+if args.precision is not None and not is_jepa:
+    p.error('precision is only supported for Atom-JEPA')
 
 if args.name:
     name = args.name
 else:
     name = f'{args.task}_{args.model}_e{args.epochs}'
+    if args.focused_jepa:
+        name += '_focused'
 
 out = Path('runs/optuna')
 
@@ -72,22 +82,34 @@ def make_cfg(trial, evaluate_test=False):
         cfg.model.morgan.use_counts = trial.suggest_categorical('morgan_use_counts', [True, False]) # count vs existence (e.g. if there are 3 Carbon in neighbourhood, its either 3 or 1 in the encoding)
 
     # MLP options exist only when the MLP readout is chosen. (the alternative is a linear readout, which has no hyperparameters to tune)
-    if readout == 'mlp':
+    if readout == 'mlp' and not args.focused_jepa:
         cfg.readout.hidden_dim = trial.suggest_int('hidden_dim', 256, 2048)
         cfg.readout.num_layers = trial.suggest_categorical('num_layers', [1,2,3,4,5])
         cfg.readout.dropout = trial.suggest_float('dropout', 0.3, 0.9)
 
-    if args.model == 'atom_jepa':
+    if is_jepa:
+        if args.precision is not None:
+            cfg.model.precision = args.precision
+        cfg.model.eval_conformers = args.eval_conformers
+        if args.focused_jepa:
+            cfg.model.freeze_encoder_epochs = trial.suggest_categorical(
+                'freeze_encoder_epochs', [epochs for epochs in (0, 2, 5) if epochs < args.epochs])
+            cfg.model.train_conformers = trial.suggest_categorical('train_conformers', [1, 2, 3])
+            cfg.model.encoder_lr = trial.suggest_float('encoder_lr', 3e-6, 3e-5, log=True)
+            cfg.model.readout_lr = trial.suggest_float('readout_lr', 3e-4, 3e-3, log=True)
+            cfg.readout.dropout = trial.suggest_float('dropout', 0.05, 0.4)
+            cfg.train.weight_decay = trial.suggest_float('weight_decay', 1e-5, 1e-2, log=True)
+            return cfg
+
         # Atom-JEPA has a separate encoder learning rate, while the readout is always trained with the readout_lr.
         cfg.model.encoder_lr = trial.suggest_float('encoder_lr', 1e-7, 1e-4, log=True)
         cfg.model.freeze_encoder = False # For now..
         cfg.model.freeze_encoder_epochs = trial.suggest_int('freeze_encoder_epochs', 0, min(10, args.epochs - 1)) # Frozen warmup before joint training, 0 = disabled
         # For Atom-JEPA, we can also tune train and eval conformer counts.
         cfg.model.train_conformers = trial.suggest_categorical('train_conformers', [1,2,3,4,5])
-        cfg.model.eval_conformers = args.eval_conformers
 
     # Batch size, readout learning rate, gradient clip, and weight decay are always tuned.
-    sizes = [2, 16] if args.model == 'atom_jepa' else [8, 64]
+    sizes = [2, 16] if is_jepa else [8, 64]
     cfg.train.batch_size = trial.suggest_int('batch_size', sizes[0], sizes[1])
     cfg.train.grad_clip = trial.suggest_float('grad_clip', 0.1, 100.0, log=True)
     cfg.model.readout_lr = trial.suggest_float('readout_lr', 1e-6, 1e-1, log=True)
@@ -110,10 +132,16 @@ study = optuna.create_study(
     study_name=name,
     direction='minimize' if args.task == 'regression' else 'maximize',
     storage=storage, load_if_exists=True,
-    sampler=optuna.samplers.TPESampler(seed=args.sampler_seed)) # Seed for baysian optimization
+    sampler=optuna.samplers.TPESampler(seed=args.sampler_seed, n_startup_trials=6 if args.focused_jepa else 10))
 
-# Diverged runs (nonfinite loss/predictions) become failed trials instead of stopping the study.
-study.optimize(objective, n_trials=args.trials, catch=(RuntimeError,))
+# Diverged runs become failed trials. Reclaim Python objects between trials.
+timeout = args.timeout_hours * 3600 if args.timeout_hours is not None else None
+study.optimize(objective, n_trials=args.trials, timeout=timeout,
+               catch=(RuntimeError,), gc_after_trial=True)
+
+done = study.get_trials(deepcopy=False, states=(optuna.trial.TrialState.COMPLETE,))
+if args.trials and not done:
+    raise SystemExit('No trial completed. Check the training log before resuming.')
 
 # Use the best trial to run a final evaluation on the test set
 if args.final:
@@ -121,7 +149,6 @@ if args.final:
     cfg = make_cfg(optuna.trial.FixedTrial(best.params), evaluate_test=True)
     run(cfg, out / name / f'final_trial_{best.number:03d}')
 
-done = [t for t in study.trials if t.state == optuna.trial.TrialState.COMPLETE]
 print(f'{len(study.trials)} trials in study, {len(done)} completed')
 if done:
     print('Best value:', study.best_value)
