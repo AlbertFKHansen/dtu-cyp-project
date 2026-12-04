@@ -1,0 +1,27 @@
+{
+  "1": {
+    "epoch": 11,
+    "score": 0.6232592914200102,
+    "eval_conformers": 1
+  },
+  "2": {
+    "epoch": 11,
+    "score": 0.6167033714772412,
+    "eval_conformers": 2
+  },
+  "3": {
+    "epoch": 11,
+    "score": 0.6150084523838061,
+    "eval_conformers": 3
+  },
+  "4": {
+    "epoch": 11,
+    "score": 0.6137872262585309,
+    "eval_conformers": 4
+  },
+  "5": {
+    "epoch": 11,
+    "score": 0.6159571775592027,
+    "eval_conformers": 5
+  }
+}

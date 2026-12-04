@@ -6,7 +6,6 @@ runs/optuna/*.json
 runs/optuna/*/trial_*
 
 multirun/*
-runs/*
 *.ipynb
 
 .*
