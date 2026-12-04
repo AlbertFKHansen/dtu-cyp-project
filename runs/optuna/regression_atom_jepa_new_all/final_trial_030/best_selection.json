@@ -1,0 +1,6 @@
+{
+  "epoch": 11,
+  "score": 0.6688353688739529,
+  "eval_conformers": 5,
+  "encoder_frozen": false
+}
